@@ -2,6 +2,9 @@
 <?php
 declare(strict_types=1);
 
+// SPDX-License-Identifier: GPL-3.0-or-later
+const VERSION = "1.1.0";
+
 final class ApiException extends RuntimeException {}
 
 final class ApiClient
@@ -11,8 +14,10 @@ final class ApiClient
     private int $retries;
     private array $headers;
     private bool $insecure;
+    private int $maxResponse;
+    private float $budget;
 
-    public function __construct(string $baseUrl, float $timeout, int $retries, array $headers, bool $insecure = false)
+    public function __construct(string $baseUrl, float $timeout, int $retries, array $headers, bool $insecure = false, int $maxResponse = 8388608, float $budget = 60.0, bool $allowHttpAuth = false)
     {
         $parts = parse_url($baseUrl);
         if ($parts === false || !in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true) || empty($parts['host'])) {
@@ -21,6 +26,19 @@ final class ApiClient
         if (isset($parts['user']) || isset($parts['pass']) || isset($parts['fragment']) || isset($parts['query'])) {
             throw new ApiException('Base URL must not contain credentials, query or fragment');
         }
+        $normalized = [];
+        foreach ($headers as $name => $value) {
+            if (!headerName($name) || preg_match('/[\x00-\x1f\x7f]/', $value)) {
+                throw new ApiException('Invalid HTTP header');
+            }
+            $normalized[strtolower($name)] = $value;
+        }
+        if (strtolower($parts['scheme']) === 'http' && $normalized !== [] && !$allowHttpAuth) {
+            throw new ApiException('Custom headers over HTTP require --allow-http-auth');
+        }
+        $this->maxResponse = $maxResponse;
+        $this->budget = $budget;
+        $headers = $normalized;
         $this->baseUrl = rtrim($baseUrl, '/') . '/';
         $this->timeout = $timeout;
         $this->retries = $retries;
@@ -44,6 +62,14 @@ final class ApiClient
             throw new ApiException('Endpoint must use the configured API origin');
         }
         $path = $parts['path'] ?? '/';
+        foreach ([$path, rawurldecode($path)] as $candidate) {
+            if (preg_match('~(?:^|/)[.]{1,2}(?:/|$)~', $candidate) || str_contains($candidate, chr(92)) || preg_match('/[\x00-\x20\x7f]/', $candidate)) {
+                throw new ApiException('Unsafe endpoint path');
+            }
+        }
+        if (preg_match('/%(?:25|2f|5c)/i', $path)) {
+            throw new ApiException('Ambiguous encoded endpoint path');
+        }
         $basePath = parse_url($this->baseUrl, PHP_URL_PATH) ?: '/';
         if (!str_starts_with($path, $basePath) || preg_match('~(?:^|/)(?:\.{1,2}|%2e(?:%2e)?)(?:/|$)~i', $path)) {
             throw new ApiException('Endpoint must remain under the configured API base path');
@@ -51,31 +77,44 @@ final class ApiClient
         return $url;
     }
 
-    public function request(string $method, string $endpoint, ?array $data = null, array $params = []): array
+    public function request(string $method, string $endpoint, mixed $data = null, array $params = []): array
     {
         $url = $this->url($endpoint);
         if ($params !== []) {
             $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
         }
         $maxAttempts = in_array($method, ['GET', 'HEAD'], true) ? $this->retries + 1 : 1;
-        $start = microtime(true);
+        $start = hrtime(true);
         $last = null;
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $remaining = $this->budget - (hrtime(true) - $start) / 1e9;
+            if ($remaining <= 0 && $last !== null) { break; }
+            $timeout = min($this->timeout, max(0.001, $remaining));
+            $buffer = '';
+            $overflow = false;
             $responseHeaders = [];
             $ch = curl_init();
             if ($ch === false) {
                 throw new ApiException('Cannot initialize cURL');
             }
             $headers = $this->headers;
-            $headers['Accept'] ??= 'application/json';
-            $headers['User-Agent'] ??= 'api-intergration-php/1.0';
+            $headers['accept'] ??= 'application/json';
+            $headers['user-agent'] ??= 'api-integration-php/1.1.0';
             $options = [
                 CURLOPT_URL => $url,
                 CURLOPT_CUSTOMREQUEST => $method,
-                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_RETURNTRANSFER => false,
+                CURLOPT_WRITEFUNCTION => function ($handle, string $chunk) use (&$buffer, &$overflow): int {
+                    if (strlen($buffer) + strlen($chunk) > $this->maxResponse) {
+                        $overflow = true;
+                        return 0;
+                    }
+                    $buffer .= $chunk;
+                    return strlen($chunk);
+                },
                 CURLOPT_FOLLOWLOCATION => false,
-                CURLOPT_CONNECTTIMEOUT_MS => (int) ceil(min($this->timeout, 10.0) * 1000),
-                CURLOPT_TIMEOUT_MS => (int) ceil($this->timeout * 1000),
+                CURLOPT_CONNECTTIMEOUT_MS => (int) ceil(min($timeout, 10.0) * 1000),
+                CURLOPT_TIMEOUT_MS => (int) ceil($timeout * 1000),
                 CURLOPT_SSL_VERIFYPEER => !$this->insecure,
                 CURLOPT_SSL_VERIFYHOST => $this->insecure ? 0 : 2,
                 CURLOPT_HEADERFUNCTION => static function ($handle, string $line) use (&$responseHeaders): int {
@@ -94,7 +133,7 @@ final class ApiClient
             }
             if ($data !== null) {
                 $options[CURLOPT_POSTFIELDS] = json_encode($data, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-                $headers['Content-Type'] = 'application/json';
+                $headers['content-type'] = 'application/json';
             }
             $headerLines = [];
             foreach ($headers as $name => $value) {
@@ -102,20 +141,32 @@ final class ApiClient
             }
             $options[CURLOPT_HTTPHEADER] = $headerLines;
             curl_setopt_array($ch, $options);
-            $body = curl_exec($ch);
+            $ok = curl_exec($ch);
+            $body = $ok === false ? false : $buffer;
+            $errno = curl_errno($ch);
+            $info = curl_getinfo($ch);
             $error = curl_error($ch);
             $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
             $duration = (float) curl_getinfo($ch, CURLINFO_TOTAL_TIME);
             curl_close($ch);
-            $retryable = $body === false || in_array($status, [429, 500, 502, 503, 504], true);
+            $retryable = !$overflow && (($body === false && in_array($errno, [5, 6, 7, 18, 28, 52, 55, 56], true)) || in_array($status, [429, 500, 502, 503, 504], true));
             $last = [
                 'method' => $method,
-                'url' => $url,
+                'url' => explode('?', $url, 2)[0],
                 'status_code' => $status,
                 'success' => $body !== false && $status >= 200 && $status < 300,
                 'attempt' => $attempt,
-                'elapsed_seconds' => round(microtime(true) - $start, 4),
+                'elapsed_seconds' => round((hrtime(true) - $start) / 1e9, 4),
                 'request_seconds' => round($duration, 4),
+                'response_bytes' => strlen($buffer),
+                'transport' => [
+                    'dns_ms' => round(($info['namelookup_time'] ?? 0) * 1000, 3),
+                    'connect_ms' => round(($info['connect_time'] ?? 0) * 1000, 3),
+                    'tls_ready_ms' => round(($info['appconnect_time'] ?? 0) * 1000, 3),
+                    'first_byte_ms' => round(($info['starttransfer_time'] ?? 0) * 1000, 3),
+                    'total_ms' => round($duration * 1000, 3),
+                    'curl_errno' => $errno,
+                ],
                 'content_type' => $responseHeaders['content-type'] ?? null,
                 'rate_limit' => [
                     'limit' => $responseHeaders['x-ratelimit-limit'] ?? null,
@@ -127,13 +178,13 @@ final class ApiClient
             ];
             if ($body !== false && $body !== '') {
                 try {
-                    $last['data'] = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
+                    $last['data'] = json_decode($body, false, 512, JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
                 } catch (JsonException) {
                     $last['data'] = $body;
                 }
             }
             if (!$last['success']) {
-                $last['error'] = $body === false ? "Transport error: $error" : "HTTP $status";
+                $last['error'] = $overflow ? "Response size limit exceeded" : ($body === false ? "Transport error ($errno)" : "HTTP $status");
             }
             if (!$retryable || $attempt === $maxAttempts) {
                 break;
@@ -147,7 +198,9 @@ final class ApiClient
                     $wait = min(30.0, max(0.0, $when - time()));
                 }
             }
-            usleep((int) ($wait * 1000000));
+            $remaining = $this->budget - (hrtime(true) - $start) / 1e9;
+            if ($wait >= $remaining) { break; }
+            usleep((int) (min($remaining, $wait + random_int(0, 100) / 1000) * 1000000));
         }
         return $last;
     }
@@ -206,6 +259,13 @@ Options:
   --output FILE            Save JSON result atomically
   --compact                Print compact JSON
   --text                   Print human-readable summary
+  --max-response BYTES     Response limit, default 8388608
+  --budget SECONDS         Per-request retry budget, default 60
+  --data-file FILE         Read JSON request body from file
+  --allow-http-auth        Permit custom headers over plain HTTP
+  --diagnostics            Display transport timing report
+  --self-test              Run offline regression checks
+  --version                Show version
   --help                   Show this help
 
 Examples:
@@ -239,6 +299,13 @@ function options(array $argv): array
         'compact' => false,
         'text' => false,
         'help' => false,
+        'version' => false,
+        'self-test' => false,
+        'diagnostics' => false,
+        'allow-http-auth' => false,
+        'max-response' => '8388608',
+        'budget' => '60',
+        'data-file' => null,
     ];
     $positional = [];
     for ($i = 1; $i < count($argv); $i++) {
@@ -256,7 +323,7 @@ function options(array $argv): array
         if (!array_key_exists($name, $defaults)) {
             throw new ApiException("Unknown option --$name");
         }
-        if (in_array($name, ['help', 'compact', 'text'], true)) {
+        if (in_array($name, ['help', 'compact', 'text', 'version', 'self-test', 'diagnostics', 'allow-http-auth'], true)) {
             if (count($split) > 1) {
                 throw new ApiException("--$name does not accept a value");
             }
@@ -293,13 +360,13 @@ function jsonObject(string $input, string $name): array
     return $value;
 }
 
-function numericOption(mixed $value, string $name, bool $integer, float $minimum): int|float
+function numericOption(mixed $value, string $name, bool $integer, float $minimum, float $maximum = 1000000): int|float
 {
     if (!is_scalar($value) || !is_numeric((string) $value)) {
         throw new ApiException("--$name must be numeric");
     }
     $number = (float) $value;
-    if (!is_finite($number) || $number < $minimum || ($integer && floor($number) !== $number)) {
+    if (!is_finite($number) || $number < $minimum || $number > $maximum || ($integer && floor($number) !== $number)) {
         throw new ApiException("Invalid value for --$name");
     }
     return $integer ? (int) $number : $number;
@@ -338,6 +405,8 @@ function main(array $argv): int
         echo usage(), PHP_EOL;
         return 0;
     }
+    if ($args['version']) { echo VERSION, PHP_EOL; return 0; }
+    if ($args['self-test']) { return selfTest(); }
     if (!extension_loaded('curl')) {
         throw new ApiException('PHP cURL extension is required');
     }
@@ -349,11 +418,11 @@ function main(array $argv): int
     if (!in_array($method, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], true)) {
         throw new ApiException("Unsupported HTTP method: $method");
     }
-    $timeout = numericOption($args['timeout'], 'timeout', false, 0.001);
-    $retries = numericOption($args['retries'], 'retries', true, 0);
-    $pages = numericOption($args['pages'], 'pages', true, 1);
-    $pageSize = numericOption($args['page-size'], 'page-size', true, 1);
-    $delay = numericOption($args['delay'], 'delay', false, 0);
+    $timeout = numericOption($args['timeout'], 'timeout', false, 0.001, 600);
+    $retries = numericOption($args['retries'], 'retries', true, 0, 10);
+    $pages = numericOption($args['pages'], 'pages', true, 1, 1000);
+    $pageSize = numericOption($args['page-size'], 'page-size', true, 1, 10000);
+    $delay = numericOption($args['delay'], 'delay', false, 0, 60);
     if ($pages > 1 && $method !== 'GET') {
         throw new ApiException('Pagination requires GET');
     }
@@ -362,13 +431,18 @@ function main(array $argv): int
     }
     $params = jsonObject($args['params'], 'params');
     $data = null;
+    if ($args['data-file'] !== null) {
+        if ($args['data'] !== null) { throw new ApiException('Choose one body source'); }
+        $args['data'] = file_get_contents($args['data-file'], false, null, 0, 8388609);
+        if ($args['data'] === false || strlen($args['data']) > 8388608) { throw new ApiException('Cannot read body or body exceeds limit'); }
+    }
     if ($args['data'] !== null) {
         try {
-            $data = json_decode($args['data'], true, 512, JSON_THROW_ON_ERROR);
+            $data = json_decode($args['data'], false, 512, JSON_THROW_ON_ERROR);
         } catch (JsonException $e) {
             throw new ApiException('Invalid data JSON: ' . $e->getMessage());
         }
-        if (!is_array($data)) {
+        if (!is_array($data) && !is_object($data)) {
             throw new ApiException('Request data must be a JSON object or array');
         }
     }
@@ -386,21 +460,21 @@ function main(array $argv): int
         if (!headerName($name) || strpbrk($value, "\r\n") !== false) {
             throw new ApiException('Invalid custom header');
         }
-        $headers[$name] = $value;
+        $headers[strtolower($name)] = $value;
     }
     if ($args['token'] !== null) {
         if (strpbrk($args['token'], "\r\n") !== false) {
             throw new ApiException('Invalid bearer token');
         }
-        $headers['Authorization'] = 'Bearer ' . $args['token'];
+        $headers['authorization'] = 'Bearer ' . $args['token'];
     }
     if ($args['api-key'] !== null) {
         if (strpbrk($args['api-key'], "\r\n") !== false) {
             throw new ApiException('Invalid API key');
         }
-        $headers[$args['api-key-header']] = $args['api-key'];
+        $headers[strtolower($args['api-key-header'])] = $args['api-key'];
     }
-    $client = new ApiClient($args['base-url'], $timeout, $retries, $headers);
+    $client = new ApiClient($args['base-url'], $timeout, $retries, $headers, false, numericOption($args['max-response'], 'max-response', true, 1, 67108864), numericOption($args['budget'], 'budget', false, 0.001, 3600), $args['allow-http-auth']);
     $result = $pages > 1
         ? $client->paginate($endpoint, $params, $pages, $pageSize, $args['page-param'], $args['size-param'], $delay)
         : $client->request($method, $endpoint, $data, $params);
@@ -412,7 +486,15 @@ function main(array $argv): int
     if ($args['output'] !== null) {
         saveJson($args['output'], $encoded);
     }
-    if ($args['text']) {
+    if ($args['diagnostics']) {
+        echo 'API // INTEGRATION ', VERSION, PHP_EOL, str_repeat('=', 48), PHP_EOL;
+        echo 'HTTP status: ', $result['status_code'] ?? 'n/a', PHP_EOL;
+        foreach ($result['transport'] ?? [] as $name => $value) {
+            printf("%-24s %s\n", $name, (string) $value);
+        }
+        echo 'Success: ', $result['success'] ? 'yes' : 'no', PHP_EOL;
+        if (isset($result['error'])) { echo 'Error: ', $result['error'], PHP_EOL; }
+    } elseif ($args['text']) {
         echo 'Success: ', $result['success'] ? 'yes' : 'no', PHP_EOL;
         echo 'Status: ', $result['status_code'] ?? 'n/a', PHP_EOL;
         echo 'Items: ', $result['items_collected'] ?? (is_array($result['data'] ?? null) ? count($result['data']) : 'n/a'), PHP_EOL;
@@ -423,6 +505,26 @@ function main(array $argv): int
         echo $encoded, PHP_EOL;
     }
     return $result['success'] ? 0 : 1;
+}
+
+function selfTest(): int
+{
+    $tests = [
+        'version parsing' => fn() => options(['main.php', '--version'])['version'],
+        'numeric bounds' => function () { try { numericOption('100', 'test', true, 0, 10); } catch (ApiException) { return true; } return false; },
+        'header validation' => fn() => headerName('X-API-Key') && !headerName('Bad Header'),
+        'JSON object fidelity' => fn() => json_encode(json_decode('{}')) === '{}',
+        'HTTP credential rejection' => function () { try { new ApiClient('http://localhost', 1, 0, ['Authorization' => 'test']); } catch (ApiException) { return true; } return false; },
+        'origin restriction' => function () { try { (new ApiClient('https://example.com/api', 1, 0, []))->request('GET', 'https://other.example/api'); } catch (ApiException) { return true; } return false; },
+        'encoded traversal rejection' => function () { try { (new ApiClient('https://example.com/api', 1, 0, []))->request('GET', '.%2e/private'); } catch (ApiException) { return true; } return false; },
+    ];
+    $failed = 0;
+    foreach ($tests as $name => $test) {
+        try { $passed = $test(); } catch (Throwable) { $passed = false; }
+        echo ($passed ? 'PASS ' : 'FAIL '), $name, PHP_EOL;
+        $failed += $passed ? 0 : 1;
+    }
+    return $failed ? 1 : 0;
 }
 
 try {
